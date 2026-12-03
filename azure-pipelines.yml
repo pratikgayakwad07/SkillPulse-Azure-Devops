@@ -1,0 +1,189 @@
+# SkillPulse DevSecOps CI/CD Pipeline for AWS (ECR + ECS)
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - group: 'skillpulse-aws-secrets' # Define AWS_REGION, ECR_REGISTRY, ECS_CLUSTER, ECS_SERVICE, etc.
+  - name: AWS_SERVICE_CONNECTION
+    value: 'aws-skillpulse-conn'
+  - name: BACKEND_IMAGE
+    value: 'skillpulse-backend'
+  - name: FRONTEND_IMAGE
+    value: 'skillpulse-frontend'
+  - name: IMAGE_TAG
+    value: '$(Build.BuildId)'
+
+stages:
+  # ---------------------------------------------------------------------------
+  # 1. Secret Scanning & Static Application Security Testing (SAST)
+  # ---------------------------------------------------------------------------
+  - stage: Security_SAST
+    displayName: 'DevSecOps: Secrets & SAST'
+    jobs:
+      - job: SecretScan
+        displayName: 'Secret Scanning (Gitleaks)'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - script: |
+              docker run --rm -v "$(Build.SourcesDirectory):/path" \
+                zricethezav/gitleaks:latest detect --source="/path" --no-git --verbose
+            displayName: 'Run Gitleaks Secret Scan'
+
+      - job: GoSAST
+        displayName: 'Go SAST & Vulnerability Check'
+        steps:
+          - checkout: self
+          - task: GoTool@0
+            inputs:
+              version: '1.22'
+          - script: |
+              cd backend
+              go vet ./...
+              go install github.com/securego/gosec/v2/cmd/gosec@latest
+              $(go env GOPATH)/bin/gosec -fmt=sarif -out=$(Build.ArtifactStagingDirectory)/gosec.sarif ./...
+            displayName: 'Run go vet & gosec'
+          - script: |
+              cd backend
+              go install golang.org/x/vuln/cmd/govulncheck@latest
+              $(go env GOPATH)/bin/govulncheck ./...
+            displayName: 'Run govulncheck (SCA)'
+          - publish: $(Build.ArtifactStagingDirectory)/gosec.sarif
+            artifact: CodeAnalysisLogs
+            condition: succeededOrFailed()
+
+      - job: LintAndValidate
+        displayName: 'Dockerfile & Compose Lint'
+        steps:
+          - checkout: self
+          - script: |
+              cp .env.example .env
+              docker compose config --quiet
+            displayName: 'Validate docker-compose.yml'
+          - script: |
+              docker run --rm -i hadolint/hadolint hadolint --failure-threshold error - < backend/Dockerfile
+              docker run --rm -i hadolint/hadolint hadolint --failure-threshold error - < nginx/Dockerfile
+            displayName: 'Lint Dockerfiles (Hadolint)'
+
+  # ---------------------------------------------------------------------------
+  # 2. Build & Container Vulnerability Scanning (Trivy)
+  # ---------------------------------------------------------------------------
+  - stage: Build_And_Scan
+    displayName: 'Build & Container Scan'
+    dependsOn: Security_SAST
+    jobs:
+      - job: BuildAndScan
+        displayName: 'Build & Trivy Scan'
+        steps:
+          - checkout: self
+          - script: |
+              docker build -t $(BACKEND_IMAGE):$(IMAGE_TAG) ./backend
+              docker build -t $(FRONTEND_IMAGE):$(IMAGE_TAG) -f nginx/Dockerfile .
+            displayName: 'Build Backend & Frontend Docker Images'
+
+          - script: |
+              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                aquasec/trivy:latest image \
+                --severity HIGH,CRITICAL \
+                --exit-code 1 \
+                --no-progress \
+                $(BACKEND_IMAGE):$(IMAGE_TAG)
+              docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                aquasec/trivy:latest image \
+                --severity HIGH,CRITICAL \
+                --exit-code 1 \
+                --no-progress \
+                $(FRONTEND_IMAGE):$(IMAGE_TAG)
+            displayName: 'Trivy Container Vulnerability Scan'
+
+          - script: |
+              docker save -o $(Build.ArtifactStagingDirectory)/backend-image.tar $(BACKEND_IMAGE):$(IMAGE_TAG)
+              docker save -o $(Build.ArtifactStagingDirectory)/frontend-image.tar $(FRONTEND_IMAGE):$(IMAGE_TAG)
+            displayName: 'Save Scanned Image Artifacts'
+
+          - publish: $(Build.ArtifactStagingDirectory)
+            artifact: DockerImages
+
+  # ---------------------------------------------------------------------------
+  # 3. Push to Amazon ECR
+  # ---------------------------------------------------------------------------
+  - stage: Push_ECR
+    displayName: 'Push to Amazon ECR'
+    dependsOn: Build_And_Scan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: PushToECR
+        displayName: 'Push Backend Image to ECR'
+        steps:
+          - download: current
+            artifact: DockerImages
+          - script: |
+              docker load -i $(Pipeline.Workspace)/DockerImages/backend-image.tar
+              docker load -i $(Pipeline.Workspace)/DockerImages/frontend-image.tar
+            displayName: 'Load Scanned Images'
+
+          - task: AWSShellScript@1
+            displayName: 'Login & Push to Amazon ECR'
+            inputs:
+              awsCredentials: '$(AWS_SERVICE_CONNECTION)'
+              regionName: '$(AWS_REGION)'
+              scriptType: 'inline'
+              inlineScript: |
+                aws ecr get-login-password --region $(AWS_REGION) | \
+                  docker login --username AWS --password-stdin $(ECR_REGISTRY)
+
+                docker tag $(BACKEND_IMAGE):$(IMAGE_TAG) $(ECR_REGISTRY)/$(BACKEND_IMAGE):$(IMAGE_TAG)
+                docker tag $(BACKEND_IMAGE):$(IMAGE_TAG) $(ECR_REGISTRY)/$(BACKEND_IMAGE):latest
+                docker push $(ECR_REGISTRY)/$(BACKEND_IMAGE):$(IMAGE_TAG)
+                docker push $(ECR_REGISTRY)/$(BACKEND_IMAGE):latest
+
+                docker tag $(FRONTEND_IMAGE):$(IMAGE_TAG) $(ECR_REGISTRY)/$(FRONTEND_IMAGE):$(IMAGE_TAG)
+                docker tag $(FRONTEND_IMAGE):$(IMAGE_TAG) $(ECR_REGISTRY)/$(FRONTEND_IMAGE):latest
+                docker push $(ECR_REGISTRY)/$(FRONTEND_IMAGE):$(IMAGE_TAG)
+                docker push $(ECR_REGISTRY)/$(FRONTEND_IMAGE):latest
+
+  # ---------------------------------------------------------------------------
+  # 4. Deploy to AWS ECS & Post-Deploy DAST / Smoke Test
+  # ---------------------------------------------------------------------------
+  - stage: Deploy_AWS
+    displayName: 'Deploy to AWS ECS & Verify'
+    dependsOn: Push_ECR
+    jobs:
+      - deployment: DeployECS
+        displayName: 'Deploy to AWS ECS Fargate'
+        environment: 'production-aws'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AWSShellScript@1
+                  displayName: 'Update ECS Service'
+                  inputs:
+                    awsCredentials: '$(AWS_SERVICE_CONNECTION)'
+                    regionName: '$(AWS_REGION)'
+                    scriptType: 'inline'
+                    inlineScript: |
+                      aws ecs update-service \
+                        --cluster $(ECS_CLUSTER) \
+                        --service $(ECS_SERVICE) \
+                        --force-new-deployment \
+                        --region $(AWS_REGION)
+
+                      aws ecs wait services-stable \
+                        --cluster $(ECS_CLUSTER) \
+                        --services $(ECS_SERVICE) \
+                        --region $(AWS_REGION)
+
+                - script: |
+                    curl -f -s "$(APP_HEALTHCHECK_URL)" || exit 1
+                  displayName: 'Post-Deploy Health Check'
