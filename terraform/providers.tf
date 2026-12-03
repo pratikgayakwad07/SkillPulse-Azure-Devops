@@ -7,15 +7,6 @@ terraform {
       version = "~> 5.0"
     }
   }
-
-  # Uncomment for remote state in S3 + DynamoDB
-  # backend "s3" {
-  #   bucket         = "skillpulse-terraform-state"
-  #   key            = "prod/terraform.tfstate"
-  #   region         = "us-east-1"
-  #   dynamodb_table = "skillpulse-terraform-locks"
-  #   encrypt        = true
-  # }
 }
 
 provider "aws" {
