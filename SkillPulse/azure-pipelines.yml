@@ -71,7 +71,7 @@ stages:
           - task: SonarCloudPublish@2
             displayName: 'Publish Quality Gate Result'
             inputs:
-              pollingTimeoutSec: '1000'
+              pollingTimeoutSec: '300'
 
   # ---------------------------------------------------------------------------
   # 4. Dependency Scanning (Snyk)
