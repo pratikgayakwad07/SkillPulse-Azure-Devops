@@ -12,7 +12,6 @@ db_username            = "skillpulse_admin"
 db_password            = "skillpulse#123"
 db_instance_class      = "db.t3.micro"
 db_multi_az            = false
-db_deletion_protection = true
 
 ecs_task_cpu      = 512
 ecs_task_memory   = 1024

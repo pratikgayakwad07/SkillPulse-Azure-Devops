@@ -48,8 +48,6 @@ resource "aws_db_instance" "this" {
   multi_az                = var.multi_az
   publicly_accessible     = false
   backup_retention_period = var.backup_retention_period
-  skip_final_snapshot     = var.skip_final_snapshot
-  deletion_protection     = var.deletion_protection
 
   tags = merge(var.tags, {
     Name = "${var.project_name}-${var.environment}-mysql"

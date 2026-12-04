@@ -18,8 +18,8 @@ variables:
   - group: 'skillpulse-aws-secrets' # Define AWS_REGION, ECR_REGISTRY, ECS_CLUSTER, ECS_SERVICE, APP_URL, SNYK_TOKEN
   - name: AWS_SERVICE_CONNECTION
     value: 'aws-skillpulse-conn'
-  - name: SONARQUBE_SERVICE_CONNECTION
-    value: 'sonarqube-conn'
+  - name: SONARCLOUD_SERVICE_CONNECTION
+    value: 'sonarcloud-conn'
   - name: BACKEND_IMAGE
     value: 'skillpulse-backend'
   - name: FRONTEND_IMAGE
@@ -45,39 +45,40 @@ stages:
             displayName: 'Gitleaks Secret Scan'
 
   # ---------------------------------------------------------------------------
-  # 3. SAST (SonarQube)
+  # 3. SAST (SonarCloud)
   # ---------------------------------------------------------------------------
-  - stage: SAST_SonarQube
-    displayName: '2. SAST (SonarQube)'
+  - stage: SAST_SonarCloud
+    displayName: '2. SAST (SonarCloud)'
     dependsOn: Secret_Scanning
     jobs:
-      - job: SonarQubeScan
-        displayName: 'SonarQube Code Analysis'
+      - job: SonarCloudScan
+        displayName: 'SonarCloud Code Analysis'
         steps:
           - checkout: self
             fetchDepth: 0
-          - task: SonarQubePrepare@6
-            displayName: 'Prepare SonarQube Analysis'
+          - task: SonarCloudPrepare@2
+            displayName: 'Prepare SonarCloud Analysis'
             inputs:
-              SonarQube: '$(SONARQUBE_SERVICE_CONNECTION)'
+              SonarCloud: '$(SONARCLOUD_SERVICE_CONNECTION)'
+              organization: '$(SONARCLOUD_ORG)'
               scannerMode: 'CLI'
               configMode: 'manual'
               cliProjectKey: 'skillpulse'
               cliProjectName: 'SkillPulse'
               cliSources: 'backend,frontend'
-          - task: SonarQubeAnalyze@6
-            displayName: 'Run SonarQube Analysis'
-          - task: SonarQubePublish@6
+          - task: SonarCloudAnalyze@2
+            displayName: 'Run SonarCloud Analysis'
+          - task: SonarCloudPublish@2
             displayName: 'Publish Quality Gate Result'
             inputs:
-              pollingTimeoutSec: '300'
+              pollingTimeoutSec: '1000'
 
   # ---------------------------------------------------------------------------
   # 4. Dependency Scanning (Snyk)
   # ---------------------------------------------------------------------------
   - stage: Dependency_Scanning
     displayName: '3. Dependency Scanning (Snyk)'
-    dependsOn: SAST_SonarQube
+    dependsOn: SAST_SonarCloud
     jobs:
       - job: SnykScan
         displayName: 'Snyk Vulnerability Scan'
