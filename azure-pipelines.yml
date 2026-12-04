@@ -1,4 +1,6 @@
 # SkillPulse DevSecOps CI/CD Pipeline for AWS (ECR + ECS)
+# Flow: Git Push -> Gitleaks -> SonarCloud -> Snyk -> Build -> Trivy -> Push ECR -> Deploy ECS -> OWASP ZAP (DAST)
+
 trigger:
   branches:
     include:
@@ -10,12 +12,14 @@ pr:
       - main
 
 pool:
-  vmImage: 'ubuntu-latest'
+  name: 'Default' # Self-hosted agent pool
 
 variables:
-  - group: 'skillpulse-aws-secrets' # Define AWS_REGION, ECR_REGISTRY, ECS_CLUSTER, ECS_SERVICE, etc.
+  - group: 'skillpulse-aws-secrets' # Define AWS_REGION, ECR_REGISTRY, ECS_CLUSTER, ECS_SERVICE, APP_URL, SNYK_TOKEN, SONARCLOUD_ORG
   - name: AWS_SERVICE_CONNECTION
     value: 'aws-skillpulse-conn'
+  - name: SONARCLOUD_SERVICE_CONNECTION
+    value: 'sonarcloud-conn'
   - name: BACKEND_IMAGE
     value: 'skillpulse-backend'
   - name: FRONTEND_IMAGE
@@ -25,70 +29,92 @@ variables:
 
 stages:
   # ---------------------------------------------------------------------------
-  # 1. Secret Scanning & Static Application Security Testing (SAST)
+  # 1 & 2. Secret Scanning (Gitleaks)
   # ---------------------------------------------------------------------------
-  - stage: Security_SAST
-    displayName: 'DevSecOps: Secrets & SAST'
+  - stage: Secret_Scanning
+    displayName: '1. Secret Scanning (Gitleaks)'
     jobs:
-      - job: SecretScan
-        displayName: 'Secret Scanning (Gitleaks)'
+      - job: Gitleaks
+        displayName: 'Run Gitleaks'
         steps:
           - checkout: self
             fetchDepth: 0
           - script: |
               docker run --rm -v "$(Build.SourcesDirectory):/path" \
                 zricethezav/gitleaks:latest detect --source="/path" --no-git --verbose
-            displayName: 'Run Gitleaks Secret Scan'
+            displayName: 'Gitleaks Secret Scan'
 
-      - job: GoSAST
-        displayName: 'Go SAST & Vulnerability Check'
+  # ---------------------------------------------------------------------------
+  # 3. SAST (SonarCloud)
+  # ---------------------------------------------------------------------------
+  - stage: SAST_SonarCloud
+    displayName: '2. SAST (SonarCloud)'
+    dependsOn: Secret_Scanning
+    jobs:
+      - job: SonarCloudScan
+        displayName: 'SonarCloud Code Analysis'
         steps:
           - checkout: self
-          - task: GoTool@0
+            fetchDepth: 0
+          - task: SonarCloudPrepare@2
+            displayName: 'Prepare SonarCloud Analysis'
             inputs:
-              version: '1.22'
-          - script: |
-              cd backend
-              go vet ./...
-              go install github.com/securego/gosec/v2/cmd/gosec@latest
-              $(go env GOPATH)/bin/gosec -fmt=sarif -out=$(Build.ArtifactStagingDirectory)/gosec.sarif ./...
-            displayName: 'Run go vet & gosec'
-          - script: |
-              cd backend
-              go install golang.org/x/vuln/cmd/govulncheck@latest
-              $(go env GOPATH)/bin/govulncheck ./...
-            displayName: 'Run govulncheck (SCA)'
-          - publish: $(Build.ArtifactStagingDirectory)/gosec.sarif
-            artifact: CodeAnalysisLogs
-            condition: succeededOrFailed()
+              SonarCloud: '$(SONARCLOUD_SERVICE_CONNECTION)'
+              organization: '$(SONARCLOUD_ORG)'
+              scannerMode: 'CLI'
+              configMode: 'manual'
+              cliProjectKey: 'skillpulse'
+              cliProjectName: 'SkillPulse'
+              cliSources: 'SkillPulse/backend,SkillPulse/frontend'
+          - task: SonarCloudAnalyze@2
+            displayName: 'Run SonarCloud Analysis'
+          - task: SonarCloudPublish@2
+            displayName: 'Publish Quality Gate Result'
+            inputs:
+              pollingTimeoutSec: '300'
 
-      - job: LintAndValidate
-        displayName: 'Dockerfile & Compose Lint'
+  # ---------------------------------------------------------------------------
+  # 4. Dependency Scanning (Snyk)
+  # ---------------------------------------------------------------------------
+  - stage: Dependency_Scanning
+    displayName: '3. Dependency Scanning (Snyk)'
+    dependsOn: SAST_SonarCloud
+    jobs:
+      - job: SnykScan
+        displayName: 'Snyk Vulnerability Scan'
         steps:
           - checkout: self
           - script: |
-              cp .env.example .env
-              docker compose config --quiet
-            displayName: 'Validate docker-compose.yml'
-          - script: |
-              docker run --rm -i hadolint/hadolint hadolint --failure-threshold error - < backend/Dockerfile
-              docker run --rm -i hadolint/hadolint hadolint --failure-threshold error - < nginx/Dockerfile
-            displayName: 'Lint Dockerfiles (Hadolint)'
+              docker run --rm \
+                -e SNYK_TOKEN=$(SNYK_TOKEN) \
+                -v "$(Build.SourcesDirectory)/SkillPulse/backend:/app" \
+                snyk/snyk:golang snyk test --severity-threshold=high
+            displayName: 'Run Snyk Dependency Scan (Go)'
 
   # ---------------------------------------------------------------------------
-  # 2. Build & Container Vulnerability Scanning (Trivy)
+  # 5 & 6. Build Application & Container Image Scanning (Trivy)
   # ---------------------------------------------------------------------------
-  - stage: Build_And_Scan
-    displayName: 'Build & Container Scan'
-    dependsOn: Security_SAST
+  - stage: Build_And_Trivy
+    displayName: '4. Build & Container Scan (Trivy)'
+    dependsOn: Dependency_Scanning
     jobs:
       - job: BuildAndScan
         displayName: 'Build & Trivy Scan'
         steps:
           - checkout: self
+          - task: GoTool@0
+            displayName: 'Setup Go 1.22'
+            inputs:
+              version: '1.22'
           - script: |
-              docker build -t $(BACKEND_IMAGE):$(IMAGE_TAG) ./backend
-              docker build -t $(FRONTEND_IMAGE):$(IMAGE_TAG) -f nginx/Dockerfile .
+              cd SkillPulse/backend
+              go mod tidy
+              go build -v ./...
+            displayName: 'Build Go Backend'
+
+          - script: |
+              docker build -t $(BACKEND_IMAGE):$(IMAGE_TAG) ./SkillPulse/backend
+              docker build -t $(FRONTEND_IMAGE):$(IMAGE_TAG) -f SkillPulse/nginx/Dockerfile ./SkillPulse
             displayName: 'Build Backend & Frontend Docker Images'
 
           - script: |
@@ -115,15 +141,15 @@ stages:
             artifact: DockerImages
 
   # ---------------------------------------------------------------------------
-  # 3. Push to Amazon ECR
+  # 7. Push Docker Image to Amazon ECR
   # ---------------------------------------------------------------------------
   - stage: Push_ECR
-    displayName: 'Push to Amazon ECR'
-    dependsOn: Build_And_Scan
+    displayName: '5. Push to Amazon ECR'
+    dependsOn: Build_And_Trivy
     condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
     jobs:
       - job: PushToECR
-        displayName: 'Push Backend Image to ECR'
+        displayName: 'Push Images to ECR'
         steps:
           - download: current
             artifact: DockerImages
@@ -153,10 +179,10 @@ stages:
                 docker push $(ECR_REGISTRY)/$(FRONTEND_IMAGE):latest
 
   # ---------------------------------------------------------------------------
-  # 4. Deploy to AWS ECS & Post-Deploy DAST / Smoke Test
+  # 8. Deploy Application to AWS ECS
   # ---------------------------------------------------------------------------
   - stage: Deploy_AWS
-    displayName: 'Deploy to AWS ECS & Verify'
+    displayName: '6. Deploy to AWS ECS'
     dependsOn: Push_ECR
     jobs:
       - deployment: DeployECS
@@ -185,5 +211,26 @@ stages:
                         --region $(AWS_REGION)
 
                 - script: |
-                    curl -f -s "$(APP_HEALTHCHECK_URL)" || exit 1
+                    curl -f -s "$(APP_URL)/health" || exit 1
                   displayName: 'Post-Deploy Health Check'
+
+  # ---------------------------------------------------------------------------
+  # 9. DAST (OWASP ZAP)
+  # ---------------------------------------------------------------------------
+  - stage: DAST_OWASP_ZAP
+    displayName: '7. DAST (OWASP ZAP)'
+    dependsOn: Deploy_AWS
+    jobs:
+      - job: ZapBaselineScan
+        displayName: 'OWASP ZAP Baseline Scan'
+        steps:
+          - script: |
+              mkdir -p $(Build.ArtifactStagingDirectory)/zap
+              docker run --rm -v $(Build.ArtifactStagingDirectory)/zap:/zap/wrk/:rw \
+                ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
+                -t "$(APP_URL)" \
+                -r zap-report.html || true
+            displayName: 'Run OWASP ZAP Baseline Scan'
+          - publish: $(Build.ArtifactStagingDirectory)/zap
+            artifact: ZapDastReport
+            condition: succeededOrFailed()
