@@ -1,5 +1,5 @@
 # SkillPulse DevSecOps CI/CD Pipeline for AWS (ECR + ECS)
-# Flow: Git Push -> Gitleaks -> SonarCloud -> Snyk -> Build -> Trivy -> Push ECR -> Deploy ECS -> OWASP ZAP (DAST)
+# Flow: Git Push -> Gitleaks -> SonarQube -> Snyk -> Build -> Trivy -> Push ECR -> Deploy ECS -> OWASP ZAP (DAST)
 
 trigger:
   branches:
@@ -15,7 +15,7 @@ pool:
   name: 'Default' # Self-hosted agent pool
 
 variables:
-  - group: 'skillpulse-aws-secrets' # Define AWS_REGION, ECR_REGISTRY, ECS_CLUSTER, ECS_SERVICE, APP_URL, SNYK_TOKEN, SONARCLOUD_ORG
+  - group: 'skillpulse-aws-secrets' # Define AWS_REGION, ECR_REGISTRY, ECS_CLUSTER, ECS_SERVICE, APP_URL, SNYK_TOKEN
   - name: AWS_SERVICE_CONNECTION
     value: 'aws-skillpulse-conn'
   - name: SONARCLOUD_SERVICE_CONNECTION
@@ -65,7 +65,7 @@ stages:
               configMode: 'manual'
               cliProjectKey: 'skillpulse'
               cliProjectName: 'SkillPulse'
-              cliSources: 'SkillPulse/backend,SkillPulse/frontend'
+              cliSources: 'backend,frontend'
           - task: SonarCloudAnalyze@2
             displayName: 'Run SonarCloud Analysis'
           - task: SonarCloudPublish@2
@@ -87,7 +87,7 @@ stages:
           - script: |
               docker run --rm \
                 -e SNYK_TOKEN=$(SNYK_TOKEN) \
-                -v "$(Build.SourcesDirectory)/SkillPulse/backend:/app" \
+                -v "$(Build.SourcesDirectory)/backend:/app" \
                 snyk/snyk:golang snyk test --severity-threshold=high
             displayName: 'Run Snyk Dependency Scan (Go)'
 
@@ -107,14 +107,14 @@ stages:
             inputs:
               version: '1.22'
           - script: |
-              cd SkillPulse/backend
+              cd backend
               go mod tidy
               go build -v ./...
             displayName: 'Build Go Backend'
 
           - script: |
-              docker build -t $(BACKEND_IMAGE):$(IMAGE_TAG) ./SkillPulse/backend
-              docker build -t $(FRONTEND_IMAGE):$(IMAGE_TAG) -f SkillPulse/nginx/Dockerfile ./SkillPulse
+              docker build -t $(BACKEND_IMAGE):$(IMAGE_TAG) ./backend
+              docker build -t $(FRONTEND_IMAGE):$(IMAGE_TAG) -f nginx/Dockerfile .
             displayName: 'Build Backend & Frontend Docker Images'
 
           - script: |
