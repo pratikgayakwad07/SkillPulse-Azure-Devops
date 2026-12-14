@@ -1,5 +1,3 @@
 ./terraform
 .terraform.lock.hcl
 terraform.tfstate
-
-vsts-agent-win-x64-5.282.0
